@@ -1,0 +1,666 @@
+---
+# =============================================================
+# TenantFlow — Full Cluster Setup Playbook
+# Covers: common setup, master init, worker join,
+#         static IP, TLS cert fix, session-1 resources
+#
+# Usage:
+#   ansible-playbook -i inventory.ini site.yml
+#   ansible-playbook -i inventory.ini site.yml --tags static-ip
+#   ansible-playbook -i inventory.ini site.yml --tags tls
+#   ansible-playbook -i inventory.ini site.yml --tags session1
+# =============================================================
+
+# ============================================================
+#  PLAY 1 — Common prerequisites on ALL nodes
+# ============================================================
+- name: Common Kubernetes prerequisites
+  hosts: all
+  become: true
+  gather_facts: true
+  tags: [common]
+
+  tasks:
+
+    - name: Disable swap immediately
+      command: swapoff -a
+      changed_when: false
+
+    - name: Remove swap from fstab
+      replace:
+        path: /etc/fstab
+        regexp: '^([^#].*\sswap\s.*)$'
+        replace: '# \1'
+
+    - name: Create kernel modules config
+      copy:
+        dest: /etc/modules-load.d/k8s.conf
+        content: |
+          overlay
+          br_netfilter
+
+    - name: Load overlay module
+      modprobe:
+        name: overlay
+        state: present
+
+    - name: Load br_netfilter module
+      modprobe:
+        name: br_netfilter
+        state: present
+
+    - name: Set sysctl params
+      copy:
+        dest: /etc/sysctl.d/k8s.conf
+        content: |
+          net.bridge.bridge-nf-call-iptables  = 1
+          net.bridge.bridge-nf-call-ip6tables = 1
+          net.ipv4.ip_forward                 = 1
+
+    - name: Apply sysctl
+      command: sysctl --system
+      changed_when: false
+
+    - name: Install containerd
+      apt:
+        name: containerd
+        state: present
+        update_cache: true
+
+    - name: Create containerd config dir
+      file:
+        path: /etc/containerd
+        state: directory
+        mode: '0755'
+
+    - name: Generate default containerd config
+      shell: containerd config default > /etc/containerd/config.toml
+      args:
+        creates: /etc/containerd/config.toml
+
+    - name: Enable SystemdCgroup in containerd
+      replace:
+        path: /etc/containerd/config.toml
+        regexp: 'SystemdCgroup = false'
+        replace: 'SystemdCgroup = true'
+
+    - name: Restart and enable containerd
+      systemd:
+        name: containerd
+        state: restarted
+        enabled: true
+        daemon_reload: true
+
+    - name: Install prerequisite packages
+      apt:
+        name:
+          - apt-transport-https
+          - ca-certificates
+          - curl
+          - gpg
+        state: present
+
+    - name: Create apt keyrings dir
+      file:
+        path: /etc/apt/keyrings
+        state: directory
+        mode: '0755'
+
+    - name: Download Kubernetes GPG key
+      shell: |
+        curl -fsSL https://pkgs.k8s.io/core:/stable:/v1.29/deb/Release.key | \
+          gpg --dearmor -o /etc/apt/keyrings/kubernetes-apt-keyring.gpg
+      args:
+        creates: /etc/apt/keyrings/kubernetes-apt-keyring.gpg
+
+    - name: Add Kubernetes apt repository
+      copy:
+        dest: /etc/apt/sources.list.d/kubernetes.list
+        content: |
+          deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] https://pkgs.k8s.io/core:/stable:/v1.29/deb/ /
+
+    - name: Install kubelet kubeadm kubectl
+      apt:
+        name: [kubelet, kubeadm, kubectl]
+        state: present
+        update_cache: true
+
+    - name: Hold kube packages at current version
+      dpkg_selections:
+        name: "{{ item }}"
+        selection: hold
+      loop: [kubelet, kubeadm, kubectl]
+
+    - name: Enable kubelet
+      systemd:
+        name: kubelet
+        state: started
+        enabled: true
+
+
+# ============================================================
+#  PLAY 2 — Static IP via netplan (all nodes)
+# ============================================================
+- name: Configure static IPs via netplan
+  hosts: all
+  become: true
+  gather_facts: true
+  tags: [static-ip]
+
+  vars:
+    gateway: "192.168.2.1"
+    dns: "8.8.8.8,8.8.4.4"
+    interface: "enp0s1"
+    static_ips:
+      master:  "192.168.2.29"
+      worker1: "192.168.2.30"
+      worker2: "192.168.2.31"
+    static_macs:
+      master:  "52:54:00:79:f5:b8"
+      worker1: "52:54:00:ab:f6:cc"
+      worker2: "52:54:00:18:8c:95"
+
+  tasks:
+
+    - name: Write static netplan config
+      copy:
+        dest: /etc/netplan/99-static.yaml
+        mode: '0600'
+        content: |
+          network:
+            version: 2
+            renderer: networkd
+            ethernets:
+              {{ interface }}:
+                match:
+                  macaddress: {{ static_macs[inventory_hostname] }}
+                set-name: {{ interface }}
+                addresses:
+                  - {{ static_ips[inventory_hostname] }}/24
+                routes:
+                  - to: default
+                    via: {{ gateway }}
+                nameservers:
+                  addresses: [{{ dns }}]
+                dhcp4: false
+
+    - name: Disable DHCP cloud-init netplan
+      command: mv /etc/netplan/50-cloud-init.yaml /etc/netplan/50-cloud-init.yaml.bak
+      args:
+        removes: /etc/netplan/50-cloud-init.yaml
+
+    - name: Apply netplan (async — IP will change, SSH will drop)
+      shell: nohup bash -c 'sleep 2 && netplan apply' &>/dev/null &
+      async: 5
+      poll: 0
+      changed_when: true
+
+    - name: Pause briefly for netplan to apply
+      pause:
+        seconds: 5
+
+    - name: End of static-ip play — cluster.sh will reconnect on new IPs
+      debug:
+        msg: "Netplan applied on {{ inventory_hostname }}. IP change in progress."
+
+
+# ============================================================
+#  PLAY 3 — Initialize master node
+# ============================================================
+- name: Initialize Kubernetes master
+  hosts: master
+  become: true
+  gather_facts: true
+  tags: [master]
+
+  vars:
+    pod_network_cidr: "10.244.0.0/16"
+    master_ip: "192.168.2.29"
+    kubeconfig: "/home/ubuntu/.kube/config"
+
+  tasks:
+
+    - name: Check if cluster already initialized
+      stat:
+        path: /etc/kubernetes/admin.conf
+      register: kubeadm_init_check
+
+    - name: Initialize cluster
+      command: >
+        kubeadm init
+        --pod-network-cidr={{ pod_network_cidr }}
+        --apiserver-advertise-address={{ master_ip }}
+      when: not kubeadm_init_check.stat.exists
+      register: kubeadm_output
+
+    - name: Create .kube directory
+      file:
+        path: /home/ubuntu/.kube
+        state: directory
+        owner: ubuntu
+        group: ubuntu
+        mode: '0755'
+
+    - name: Copy admin.conf to ubuntu user
+      copy:
+        src: /etc/kubernetes/admin.conf
+        dest: "{{ kubeconfig }}"
+        owner: ubuntu
+        group: ubuntu
+        mode: '0600'
+        remote_src: true
+
+    - name: Install Flannel CNI
+      become: false
+      command: >
+        kubectl apply -f
+        https://github.com/flannel-io/flannel/releases/latest/download/kube-flannel.yml
+      environment:
+        KUBECONFIG: "{{ kubeconfig }}"
+
+    - name: Label kube-flannel namespace as privileged
+      become: false
+      command: >
+        kubectl label ns kube-flannel
+        pod-security.kubernetes.io/enforce=privileged
+        pod-security.kubernetes.io/warn=privileged
+        pod-security.kubernetes.io/audit=privileged
+        --overwrite
+      environment:
+        KUBECONFIG: "{{ kubeconfig }}"
+
+    - name: Wait for master node Ready
+      become: false
+      command: kubectl get nodes
+      environment:
+        KUBECONFIG: "{{ kubeconfig }}"
+      register: node_status
+      until: "'Ready' in node_status.stdout"
+      retries: 20
+      delay: 15
+
+    - name: Generate worker join command
+      command: kubeadm token create --print-join-command
+      register: join_command_raw
+
+    - name: Save join command locally
+      local_action:
+        module: copy
+        content: "{{ join_command_raw.stdout }}"
+        dest: "./join_command.sh"
+        mode: '0600'
+      become: false
+
+
+# ============================================================
+#  PLAY 4 — Join worker nodes
+# ============================================================
+- name: Join worker nodes to cluster
+  hosts: workers
+  become: true
+  gather_facts: false
+  tags: [workers]
+
+  tasks:
+
+    - name: Check if already joined
+      stat:
+        path: /etc/kubernetes/kubelet.conf
+      register: kubelet_conf
+
+    - name: Read join command
+      set_fact:
+        join_command: "{{ lookup('file', './join_command.sh') }}"
+      when: not kubelet_conf.stat.exists
+
+    - name: Join cluster
+      command: "{{ join_command }}"
+      when: not kubelet_conf.stat.exists
+
+    - name: Ensure kubelet running
+      systemd:
+        name: kubelet
+        state: started
+        enabled: true
+
+
+# ============================================================
+#  PLAY 5 — Fix TLS certificate for new static IP
+# ============================================================
+- name: Regenerate API server TLS certificate
+  hosts: master
+  become: true
+  gather_facts: true
+  tags: [tls]
+
+  vars:
+    master_ip: "192.168.2.29"
+    pki_dir: /etc/kubernetes/pki
+    kubeconfig: /home/ubuntu/.kube/config
+
+  tasks:
+
+    - name: Patch all k8s configs with static IP
+      shell: |
+        for f in /etc/kubernetes/manifests/etcd.yaml \
+                  /etc/kubernetes/manifests/kube-apiserver.yaml \
+                  /etc/kubernetes/admin.conf \
+                  /etc/kubernetes/kubelet.conf \
+                  /etc/kubernetes/controller-manager.conf \
+                  /etc/kubernetes/scheduler.conf; do
+          [ -f "$f" ] && sed -i "s/192\.168\.[0-9]*\.[0-9]*/{{ master_ip }}/g" "$f" || true
+        done
+      changed_when: true
+
+    - name: Backup PKI directory
+      copy:
+        src: "{{ pki_dir }}/"
+        dest: "{{ pki_dir }}.bak/"
+        remote_src: true
+        mode: preserve
+
+    - name: Remove stale apiserver cert
+      file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - "{{ pki_dir }}/apiserver.crt"
+        - "{{ pki_dir }}/apiserver.key"
+
+    - name: Regenerate apiserver cert with correct SAN
+      command: >
+        kubeadm init phase certs apiserver
+        --apiserver-advertise-address={{ master_ip }}
+        --apiserver-cert-extra-sans={{ master_ip }},127.0.0.1,master
+
+    - name: Verify new IP in cert SAN
+      command: >
+        openssl x509 -in {{ pki_dir }}/apiserver.crt -noout -text
+      register: cert_check
+      changed_when: false
+
+    - name: Assert IP is in cert
+      assert:
+        that: master_ip in cert_check.stdout
+        success_msg: "{{ master_ip }} confirmed in cert SAN ✓"
+        fail_msg: "{{ master_ip }} NOT in cert — regeneration failed"
+
+    - name: Restart kubelet
+      systemd:
+        name: kubelet
+        state: restarted
+        daemon_reload: true
+
+    - name: Wait for API server
+      become: false
+      command: kubectl get nodes
+      environment:
+        KUBECONFIG: "{{ kubeconfig }}"
+      register: api_check
+      until: api_check.rc == 0
+      retries: 24
+      delay: 5
+
+    - name: Ensure kubeconfig is in ubuntu home dir
+      copy:
+        src: /etc/kubernetes/admin.conf
+        dest: "{{ kubeconfig }}"
+        owner: ubuntu
+        group: ubuntu
+        mode: '0600'
+        remote_src: true
+        force: false
+
+
+# ============================================================
+#  PLAY 6 — Patch worker k8s configs with new master IP
+# ============================================================
+- name: Patch worker Kubernetes configs
+  hosts: workers
+  become: true
+  gather_facts: false
+  tags: [tls, workers]
+
+  vars:
+    master_ip: "192.168.2.29"
+
+  tasks:
+
+    - name: Patch all worker k8s configs with master IP
+      shell: |
+        find /etc/kubernetes -type f -name '*.conf' | \
+          xargs sed -i 's/192\.168\.[0-9]*\.[0-9]*/{{ master_ip }}/g'
+      changed_when: true
+
+    - name: Restart kubelet on workers
+      systemd:
+        name: kubelet
+        state: restarted
+
+
+# ============================================================
+#  PLAY 7 — Session 1: Namespaces, Quotas, LimitRanges,
+#            Node labels, Taints, NodeAffinity
+# ============================================================
+- name: Session 1 — TenantFlow namespace setup
+  hosts: master
+  become: false
+  gather_facts: false
+  tags: [session1]
+
+  vars:
+    kubeconfig: /home/ubuntu/.kube/config
+
+  tasks:
+
+    # ── Namespaces ───────────────────────────────────────────
+    - name: Create tenant namespaces
+      command: >
+        kubectl apply -f -
+      args:
+        stdin: |
+          apiVersion: v1
+          kind: Namespace
+          metadata:
+            name: tenant-a
+            labels:
+              tenant: tenant-a
+              environment: production
+              team: team-a
+              pod-security.kubernetes.io/enforce: "baseline"
+              pod-security.kubernetes.io/warn: "restricted"
+          ---
+          apiVersion: v1
+          kind: Namespace
+          metadata:
+            name: tenant-b
+            labels:
+              tenant: tenant-b
+              environment: production
+              team: team-b
+              pod-security.kubernetes.io/enforce: "baseline"
+              pod-security.kubernetes.io/warn: "restricted"
+      environment:
+        KUBECONFIG: "{{ kubeconfig }}"
+
+    # ── ResourceQuotas ───────────────────────────────────────
+    - name: Apply ResourceQuotas
+      command: kubectl apply -f -
+      args:
+        stdin: |
+          apiVersion: v1
+          kind: ResourceQuota
+          metadata:
+            name: tenant-a-quota
+            namespace: tenant-a
+            labels:
+              tenant: tenant-a
+          spec:
+            hard:
+              pods: "10"
+              requests.cpu: "2"
+              requests.memory: "1Gi"
+              limits.cpu: "4"
+              limits.memory: "2Gi"
+              count/deployments.apps: "5"
+              count/persistentvolumeclaims: "4"
+          ---
+          apiVersion: v1
+          kind: ResourceQuota
+          metadata:
+            name: tenant-b-quota
+            namespace: tenant-b
+            labels:
+              tenant: tenant-b
+          spec:
+            hard:
+              pods: "10"
+              requests.cpu: "2"
+              requests.memory: "1Gi"
+              limits.cpu: "4"
+              limits.memory: "2Gi"
+              count/deployments.apps: "5"
+              count/persistentvolumeclaims: "4"
+      environment:
+        KUBECONFIG: "{{ kubeconfig }}"
+
+    # ── LimitRanges ──────────────────────────────────────────
+    - name: Apply LimitRanges
+      command: kubectl apply -f -
+      args:
+        stdin: |
+          apiVersion: v1
+          kind: LimitRange
+          metadata:
+            name: tenant-a-limits
+            namespace: tenant-a
+          spec:
+            limits:
+            - default:
+                cpu: "500m"
+                memory: "256Mi"
+              defaultRequest:
+                cpu: "100m"
+                memory: "128Mi"
+              type: Container
+          ---
+          apiVersion: v1
+          kind: LimitRange
+          metadata:
+            name: tenant-b-limits
+            namespace: tenant-b
+          spec:
+            limits:
+            - default:
+                cpu: "500m"
+                memory: "256Mi"
+              defaultRequest:
+                cpu: "100m"
+                memory: "128Mi"
+              type: Container
+      environment:
+        KUBECONFIG: "{{ kubeconfig }}"
+
+    # ── Node labels ──────────────────────────────────────────
+    - name: Label worker nodes with tenant
+      command: "kubectl label node {{ item.node }} tenant={{ item.tenant }} --overwrite"
+      loop:
+        - { node: worker1, tenant: tenant-a }
+        - { node: worker2, tenant: tenant-b }
+      environment:
+        KUBECONFIG: "{{ kubeconfig }}"
+
+    # ── Node taints ──────────────────────────────────────────
+    - name: Taint worker nodes for tenant isolation
+      command: >
+        kubectl taint node {{ item.node }}
+        tenant={{ item.tenant }}:NoSchedule --overwrite
+      loop:
+        - { node: worker1, tenant: tenant-a }
+        - { node: worker2, tenant: tenant-b }
+      environment:
+        KUBECONFIG: "{{ kubeconfig }}"
+
+    # ── tenant-b worker deployment with affinity ─────────────
+    - name: Deploy tenant-b worker with node affinity
+      command: kubectl apply -f -
+      args:
+        stdin: |
+          apiVersion: apps/v1
+          kind: Deployment
+          metadata:
+            name: tenant-b-worker
+            namespace: tenant-b
+            labels:
+              app: tenant-b-worker
+          spec:
+            replicas: 1
+            selector:
+              matchLabels:
+                app: tenant-b-worker
+            template:
+              metadata:
+                labels:
+                  app: tenant-b-worker
+              spec:
+                affinity:
+                  nodeAffinity:
+                    requiredDuringSchedulingIgnoredDuringExecution:
+                      nodeSelectorTerms:
+                        - matchExpressions:
+                            - key: tenant
+                              operator: In
+                              values:
+                                - tenant-b
+                tolerations:
+                  - key: tenant
+                    operator: Equal
+                    value: tenant-b
+                    effect: NoSchedule
+                containers:
+                  - name: busybox
+                    image: busybox
+                    command: ["sleep", "3600"]
+                    resources:
+                      requests:
+                        cpu: "100m"
+                        memory: "64Mi"
+                      limits:
+                        cpu: "500m"
+                        memory: "128Mi"
+      environment:
+        KUBECONFIG: "{{ kubeconfig }}"
+
+    # ── Final verification ───────────────────────────────────
+    - name: Verify namespaces
+      command: kubectl get ns tenant-a tenant-b --show-labels
+      environment:
+        KUBECONFIG: "{{ kubeconfig }}"
+      register: ns_out
+      changed_when: false
+
+    - name: Print namespace status
+      debug:
+        var: ns_out.stdout_lines
+
+    - name: Verify quotas
+      command: kubectl get resourcequota -A
+      environment:
+        KUBECONFIG: "{{ kubeconfig }}"
+      register: quota_out
+      changed_when: false
+
+    - name: Print quota status
+      debug:
+        var: quota_out.stdout_lines
+
+    - name: Final node status
+      command: kubectl get nodes -o wide
+      environment:
+        KUBECONFIG: "{{ kubeconfig }}"
+      register: nodes_out
+      changed_when: false
+
+    - name: Print node status
+      debug:
+        var: nodes_out.stdout_lines

@@ -1,1 +1,0 @@
-kubeadm join 192.168.2.29:6443 --token c21wvt.7vkqvvxq03n1gnpn --discovery-token-ca-cert-hash sha256:c9ebf59632e2c7d347f07bac67f80fb888b912d877691e7ebbcf07a155ee8bea 

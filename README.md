@@ -43,7 +43,7 @@ Cluster layout:
 ## Repository Structure
 
 ```
-tenantflow-k8s/
+rajat0327/tenantflow-k8s/
 ├── Jenkinsfile          # Multistage pipeline with Slack notifications
 ├── site.yml             # Consolidated Ansible playbook (7 tagged plays)
 ├── cluster.sh           # Local cluster manager (start/stop/rebuild/status)
